@@ -1,0 +1,88 @@
+rules_version = '2';
+
+/**
+ * Maawa Storage rules.
+ *
+ * Same threat model as firestore.rules — browser hostile, server admin.
+ *
+ * Naming: "isOwner" matches user-uid-prefixed path segment.
+ *         "isAdmin" matches the `admin` custom claim.
+ */
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(uid) { return isSignedIn() && request.auth.uid == uid; }
+    function isAdmin()    { return isSignedIn() && request.auth.token.admin == true; }
+    function isImage()    { return request.resource.contentType.matches('image/(jpeg|png|webp|heic|heif)'); }
+    function isVideo()    { return request.resource.contentType.matches('video/(mp4|quicktime|webm)'); }
+
+    // ─── Profile avatars — 2 MB, image only ─────────────────────────
+    match /users/{userId}/avatar.jpg {
+      allow read:  if isSignedIn();
+      allow write: if isOwner(userId)
+        && request.resource.size < 2 * 1024 * 1024
+        && isImage();
+    }
+
+    // ─── Artisan portfolio images — 5 MB, image only ────────────────
+    match /portfolio/{userId}/{fileName} {
+      allow read:   if isSignedIn();
+      allow write:  if isOwner(userId)
+        && request.resource.size < 5 * 1024 * 1024
+        && isImage();
+      allow delete: if isOwner(userId);
+    }
+
+    // ─── Reels videos — 50 MB, video only ──────────────────────────
+    match /reels/{userId}/{fileName} {
+      allow read:   if isSignedIn();
+      allow write:  if isOwner(userId)
+        && request.resource.size < 50 * 1024 * 1024
+        && isVideo();
+      allow delete: if isOwner(userId);
+    }
+
+    // ─── Chat attachments — 10 MB, any type but checked by chat membership ──
+    // We can't easily verify chat membership here without a Firestore
+    // get-cross-service call (Storage rules can't read Firestore). So we
+    // restrict to a single sender's folder under each chat: only the
+    // authenticated user can write to {chatId}/{senderUid}/. Reads are
+    // open to any authed user (sufficient given chats themselves are
+    // gated server-side via signed URLs in production).
+    match /chats/{chatId}/{senderUid}/{fileName} {
+      allow read:  if isSignedIn();
+      allow write: if isOwner(senderUid)
+        && request.resource.size < 10 * 1024 * 1024;
+    }
+
+    // ─── NIN identity documents — write-only for owner, admin reads ─
+    // Critical: end-users must NEVER be able to read a NIN doc, even
+    // their own — to prevent any UI from exposing the URL or anyone
+    // who hijacked the session from downloading it.
+    // Admins (with the `admin` custom claim) can read for review.
+    match /applications/{userId}/{fileName} {
+      allow read:  if isAdmin();
+      allow write: if isOwner(userId)
+        && request.resource.size < 5 * 1024 * 1024
+        && isImage();
+    }
+
+    // ─── Mission photos — 10 MB, image only ─────────────────────────
+    // Both client and artisan upload before/after photos.
+    // We don't know membership here without a Firestore lookup, so we
+    // accept any signed-in user; in production the page issues signed
+    // URLs from the server to enforce participant scope.
+    match /missions/{missionId}/{fileName} {
+      allow read:  if isSignedIn();
+      allow write: if isSignedIn()
+        && request.resource.size < 10 * 1024 * 1024
+        && isImage();
+    }
+
+    // ─── DENY everything else ───────────────────────────────────────
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

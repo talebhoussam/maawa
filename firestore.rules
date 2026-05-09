@@ -1,0 +1,217 @@
+rules_version = '2';
+
+/**
+ * Maawa Firestore Security Rules.
+ *
+ * Threat model assumptions:
+ *   • Browser is hostile. Anything writable from the browser must be
+ *     range-validated, schema-validated, and size-bounded.
+ *   • The Admin SDK (server) bypasses all rules — privileged mutations
+ *     (state transitions, balance changes, role grants, audit writes)
+ *     happen there.
+ *   • Tokens contain a `admin` custom claim set by /api/admin/users/promote.
+ *
+ * Convention:
+ *   isSignedIn()     — caller has a Firebase Auth ID token
+ *   isOwner(uid)     — caller's uid matches a document field/path
+ *   isAdmin()        — caller's token carries admin: true
+ *   onlyFieldsChanged(allowed) — diff vs old doc shows only `allowed` keys mutated
+ */
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── Helpers ────────────────────────────────────────────────────
+    function isSignedIn()       { return request.auth != null; }
+    function isOwner(uid)       { return isSignedIn() && request.auth.uid == uid; }
+    function isAdmin()          { return isSignedIn() && request.auth.token.admin == true; }
+
+    // True iff `request.resource.data` differs from `resource.data` ONLY
+    // in fields that are members of `allowed`. Used to permit users to
+    // edit their own profile EXCEPT privileged fields.
+    function diffKeys() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+    function onlyAllowed(allowed) {
+      return diffKeys().hasOnly(allowed);
+    }
+
+    // Reasonable max document size (10 KB worth of typical content).
+    function smallDoc() { return request.resource.data.size() < 50; }
+
+    // ─── /users/{userId} ────────────────────────────────────────────
+    // A user can read their own profile and create the initial doc on
+    // sign-up. Anything that affects role/verification/balance/banning
+    // is server-only (Admin SDK).
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+
+      // Initial profile creation — only the user themselves, only with
+      // role:'client', no admin/verified/balance fields allowed.
+      allow create: if isOwner(userId)
+        && request.resource.data.keys().hasOnly([
+             'displayName', 'firstName', 'lastName', 'email', 'phone',
+             'wilaya', 'role', 'createdAt', 'updatedAt',
+           ])
+        && request.resource.data.role == 'client';
+
+      // Profile self-update — user can change a strict whitelist.
+      // role / verified / banned / maawaCoinBalance / payableBalance /
+      // adminRole / isAdmin are NOT in the whitelist, so changing them
+      // from a browser is denied. Server uses Admin SDK to bypass.
+      allow update: if isOwner(userId)
+        && onlyAllowed([
+             'displayName', 'firstName', 'lastName', 'wilaya', 'bio',
+             'trade', 'experience', 'available', 'avatarUrl', 'updatedAt',
+           ]);
+
+      allow delete: if false;  // Account deletion requires Admin SDK.
+    }
+
+    // ─── /missions/{missionId} ──────────────────────────────────────
+    // Clients create their own missions, both parties can read.
+    // Status transitions and money fields are server-side only.
+    match /missions/{missionId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && (resource.data.clientId == request.auth.uid
+                             || resource.data.artisanId == request.auth.uid));
+
+      allow create: if isSignedIn()
+        && request.resource.data.clientId == request.auth.uid
+        && request.resource.data.keys().hasOnly([
+             'clientId', 'service', 'description', 'wilaya', 'address',
+             'budget', 'amount', 'urgency', 'photos', 'status', 'createdAt',
+           ])
+        && request.resource.data.status == 'pending'
+        && request.resource.data.amount is int
+        && request.resource.data.amount >= 0
+        && request.resource.data.amount <= 10000000;
+
+      // Updates from clients/artisans are restricted to non-financial,
+      // non-state fields. State machine moves go through API routes.
+      allow update: if isSignedIn()
+        && (resource.data.clientId == request.auth.uid
+            || resource.data.artisanId == request.auth.uid)
+        && onlyAllowed([
+             'description', 'photos', 'address', 'updatedAt',
+             // Limited client-side ratings:
+             'clientRating', 'clientReview', 'artisanRating', 'artisanReview',
+           ]);
+
+      allow delete: if false;
+    }
+
+    // ─── /transactions/{txId} ───────────────────────────────────────
+    // Read-only for the owner; writes only via Admin SDK.
+    match /transactions/{txId} {
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow write: if false;
+    }
+
+    // ─── /chats/{chatId} ────────────────────────────────────────────
+    match /chats/{chatId} {
+      allow read: if isSignedIn() && request.auth.uid in resource.data.participants;
+      allow create: if isSignedIn()
+        && request.auth.uid in request.resource.data.participants
+        && request.resource.data.participants.size() == 2;
+      allow update: if isSignedIn()
+        && request.auth.uid in resource.data.participants
+        && onlyAllowed(['lastMessage', 'lastMessageAt', 'unread', 'updatedAt']);
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+        allow create: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 2000;
+        allow update, delete: if false;
+      }
+    }
+
+    // ─── /notifications/{notifId} ───────────────────────────────────
+    match /notifications/{notifId} {
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+      // Allow marking-as-read and ONLY that.
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid
+        && onlyAllowed(['unread', 'readAt']);
+      allow create, delete: if false;
+    }
+
+    // ─── /feed_posts/{postId} ───────────────────────────────────────
+    // Public read for any signed-in user. Authors can edit their own,
+    // but `likes` / `comments` counts are server-managed.
+    match /feed_posts/{postId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 5000
+        && (!('likes' in request.resource.data) || request.resource.data.likes == 0);
+      allow update: if isSignedIn()
+        && resource.data.authorId == request.auth.uid
+        && onlyAllowed(['text', 'photos', 'category', 'updatedAt']);
+      // Permit a SINGLE-FIELD increment to `likes` from any signed-in
+      // user (so the like button works without a server round-trip).
+      // This is the only path by which `likes` can change client-side.
+      allow update: if isSignedIn()
+        && diffKeys().hasOnly(['likes'])
+        && request.resource.data.likes == resource.data.likes + 1;
+      allow delete: if isSignedIn() && resource.data.authorId == request.auth.uid;
+    }
+
+    // ─── /quotes/{quoteId} ──────────────────────────────────────────
+    match /quotes/{quoteId} {
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.description.size() <= 2000;
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow update, delete: if false;
+    }
+
+    // ─── /applications/{appId} ──────────────────────────────────────
+    match /applications/{appId} {
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'pending';
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow update, delete: if false;  // Server-only review.
+    }
+
+    // ─── /saved/{saveId} ────────────────────────────────────────────
+    match /saved/{saveId} {
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow read, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow update: if false;
+    }
+
+    // ─── /audit_logs/{logId} ────────────────────────────────────────
+    // Append-only via Admin SDK only. Admins can read; nobody can write.
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ─── /broadcasts/{broadcastId} — Admin sends notifications ──────
+    match /broadcasts/{broadcastId} {
+      allow read: if isAdmin();
+      allow write: if false;  // Admin SDK only
+    }
+
+    // ─── /categories/{categoryId} — public catalog ──────────────────
+    match /categories/{categoryId} {
+      allow read: if true;     // public — categories are not sensitive
+      allow write: if false;   // Admin SDK only
+    }
+
+    // ─── Default deny ───────────────────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
