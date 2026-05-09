@@ -1,183 +1,143 @@
-import { useState, useEffect } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
-import { auth, db } from '@/lib/firebase';
-import {
-  onSnapshot,
-  query,
-  collection,
-  where,
-  orderBy,
-} from 'firebase/firestore';
+'use client';
 
-// ─── Helper: get a stable user ID that triggers re-runs safely ───────────────
-function useCurrentUid() {
-  const [uid, setUid] = useState<string | null>(null);
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (u) => setUid(u?.uid ?? null));
-    return unsub;
-  }, []);
-  return uid;
+import { useEffect, useState } from 'react';
+import { auth, db } from '@/lib/firebase';
+import { collection, query, where, getDocs, orderBy, Timestamp, doc, getDoc, onSnapshot } from 'firebase/firestore';
+import { User } from 'firebase/auth';
+
+// Minimal user type, adapt as needed
+export interface MaawaUser {
+  uid: string;
+  displayName?: string | null;
+  email?: string | null;
+  photoURL?: string | null;
+  role?: 'client' | 'artisan';
+  maawaCoinBalance?: number;
 }
 
-// ─── Hooks ────────────────────────────────────────────────────────────────────
-
-export function useMissions() {
-  const uid = useCurrentUid();
-  const [missions, setMissions] = useState<any[]>([]);
+export function useUser() {
+  const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (!uid || !db) { setLoading(false); return; }
-    try {
-      const q = query(collection(db, 'missions'), where('clientId', '==', uid));
-      const unsub = onSnapshot(q,
-        (snap) => {
-          setMissions(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          setLoading(false);
-        },
-        (err) => { console.error('missions:', err); setLoading(false); }
-      );
-      return unsub;
-    } catch { setLoading(false); }
-  }, [uid]);
+    const unsubscribe = auth.onAuthStateChanged((user) => {
+      setUser(user);
+      setLoading(false);
+    });
 
-  return { missions, loading };
+    return () => unsubscribe();
+  }, []);
+
+  return { user, loading };
+}
+
+// Hook to get all users for admin
+export function useAdminUsers() {
+  const [users, setUsers] = useState<MaawaUser[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const q = query(collection(db, 'users'));
+    const unsubscribe = onSnapshot(q, (querySnapshot) => {
+      const usersData: MaawaUser[] = [];
+      querySnapshot.forEach((doc) => {
+        usersData.push({ uid: doc.id, ...doc.data() } as MaawaUser);
+      });
+      setUsers(usersData);
+      setLoading(false);
+    }, (error) => {
+      console.error("Error fetching users:", error);
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  return { users, loading };
+}
+
+
+interface Transaction {
+  id: string;
+  type: 'credit' | 'debit';
+  amount: number;
+  desc: string;
+  date: string; // Or Date object
 }
 
 export function useWallet() {
-  const uid = useCurrentUid();
-  const [transactions, setTransactions] = useState<any[]>([]);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (!uid || !db) { setLoading(false); return; }
-    try {
-      const q = query(collection(db, 'transactions'), where('userId', '==', uid));
-      const unsub = onSnapshot(q,
-        (snap) => {
-          setTransactions(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          setLoading(false);
-        },
-        () => setLoading(false)
-      );
-      return unsub;
-    } catch { setLoading(false); }
-  }, [uid]);
+    const fetchWalletData = async () => {
+      try {
+        const response = await fetch('/api/wallet');
+        const data = await response.json();
+        setTransactions(data.transactions);
+      } catch (error) {
+        console.error('Error fetching wallet data:', error);
+      }
+      setLoading(false);
+    };
+
+    fetchWalletData();
+  }, []);
 
   return { transactions, loading };
 }
 
-export function useFeed() {
-  const uid = useCurrentUid();
-  const [posts, setPosts] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    if (!uid || !db) { setLoading(false); return; }
-    try {
-      const q = query(collection(db, 'feed_posts'), orderBy('createdAt', 'desc'));
-      const unsub = onSnapshot(q,
-        (snap) => {
-          setPosts(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          setLoading(false);
-        },
-        () => setLoading(false)
-      );
-      return unsub;
-    } catch { setLoading(false); }
-  }, [uid]);
-
-  return { posts, loading };
+export interface PayoutRequest {
+  id: string;
+  userId: string;
+  userName: string;
+  amount: number;
+  status: 'pending' | 'completed' | 'rejected';
+  requestedAt: Timestamp;
+  processedAt?: Timestamp;
 }
 
-export function useChat() {
-  const uid = useCurrentUid();
-  const [chats, setChats] = useState<any[]>([]);
+// MOCK Data
+const mockPayouts: PayoutRequest[] = [
+  {
+    id: 'payout1',
+    userId: 'user123',
+    userName: 'Artisan John',
+    amount: 15000,
+    status: 'pending',
+    requestedAt: Timestamp.fromDate(new Date('2024-05-23T10:00:00Z')),
+  },
+  {
+    id: 'payout2',
+    userId: 'user456',
+    userName: 'Plumber Jane',
+    amount: 22000,
+    status: 'pending',
+    requestedAt: Timestamp.fromDate(new Date('2024-05-24T14:30:00Z')),
+  },
+  {
+    id: 'payout3',
+    userId: 'user789',
+    userName: 'Electrician Mike',
+    amount: 8000,
+    status: 'completed',
+    requestedAt: Timestamp.fromDate(new Date('2024-05-20T09:00:00Z')),
+    processedAt: Timestamp.fromDate(new Date('2024-05-21T11:00:00Z')),
+  },
+];
+
+export function usePayouts() {
+  const [payouts, setPayouts] = useState<PayoutRequest[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (!uid || !db) { setLoading(false); return; }
-    try {
-      const q = query(collection(db, 'chats'), where('participants', 'array-contains', uid));
-      const unsub = onSnapshot(q,
-        (snap) => {
-          setChats(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          setLoading(false);
-        },
-        () => setLoading(false)
-      );
-      return unsub;
-    } catch { setLoading(false); }
-  }, [uid]);
-
-  return { chats, loading };
-}
-
-export function useNotifications() {
-  const uid = useCurrentUid();
-  const [notifications, setNotifications] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    if (!uid || !db) { setLoading(false); return; }
-    try {
-      const q = query(collection(db, 'notifications'), where('userId', '==', uid));
-      const unsub = onSnapshot(q,
-        (snap) => {
-          setNotifications(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          setLoading(false);
-        },
-        () => setLoading(false)
-      );
-      return unsub;
-    } catch { setLoading(false); }
-  }, [uid]);
-
-  return { notifications, loading };
-}
-
-// ─── Admin Hooks ──────────────────────────────────────────────────────────────
-
-export function useAdminMissions() {
-  const [missions, setMissions] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    if (!db) { setLoading(false); return; }
-    try {
-      const q = query(collection(db, 'missions'), orderBy('createdAt', 'desc'));
-      const unsub = onSnapshot(q,
-        (snap) => {
-          setMissions(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          setLoading(false);
-        },
-        (err) => { console.error('admin missions:', err); setLoading(false); }
-      );
-      return unsub;
-    } catch { setLoading(false); }
+    // Simulate API call to fetch payouts
+    setTimeout(() => {
+      setPayouts(mockPayouts);
+      setLoading(false);
+    }, 800);
   }, []);
 
-  return { missions, loading };
-}
-
-export function useAdminUsers() {
-  const [users, setUsers] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    if (!db) { setLoading(false); return; }
-    try {
-      const q = query(collection(db, 'users'), orderBy('createdAt', 'desc'));
-      const unsub = onSnapshot(q,
-        (snap) => {
-          setUsers(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          setLoading(false);
-        },
-        (err) => { console.error('admin users:', err); setLoading(false); }
-      );
-      return unsub;
-    } catch { setLoading(false); }
-  }, []);
-
-  return { users, loading };
+  return { payouts, loading };
 }
